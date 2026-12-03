@@ -32,15 +32,16 @@ With "Outer Dead Zone" idea from u/lizin5ths (fork [Haasman0 / AnalogsEnhancer](
 
 ## How to Use
 
-1. Copy **Happysticks.skprx** to **ux0:Happysticks/Happysticks.skprx**.
-2. Leave **ux0:data/Happysticks/config.txt** absent to use automatic calibration with adaptive dead zones. Create it only if you want guided calibration or custom radial settings.
-3. In your active taiHEN config, replace the old Happysticks entry under `*KERNEL` with the line below. If a storage plugin mounts `ux0:`, place Happysticks after it.
-```
-# Happysticks
-*KERNEL
-ux0:Happysticks/Happysticks.skprx
-```
-4. Reboot PS Vita _(Reboot also required after config changes)_
+1. Choose one install folder and copy `Happysticks.skprx` there.
+2. Add the matching plugin path under `*KERNEL` in your active taiHEN config. Keep only one Happysticks entry. If a storage plugin mounts `ux0:`, list Happysticks after it when installing on `ux0:`.
+3. Reboot the Vita. Reboot again after changing Happysticks settings.
+
+| Install folder | taiHEN entry | Optional settings file |
+| --- | --- | --- |
+| `ur0:tai/Happysticks/` | `ur0:tai/Happysticks/Happysticks.skprx` | `ur0:tai/Happysticks/Happysticks.cfg` |
+| `ux0:Happysticks/` | `ux0:Happysticks/Happysticks.skprx` | `ux0:Happysticks/Happysticks.cfg` |
+
+Happysticks tries the `ur0:` settings file first, then the `ux0:` settings file, then the old `ux0:data/Happysticks/config.txt` for compatibility. The first file it can open takes precedence. Leave all three absent to use automatic calibration with adaptive dead zones. If the selected file is empty or invalid, Happysticks also uses the adaptive defaults.
 
 Leave both sticks untouched when opening the first app that reads analogue input. Automatic calibration starts with the first valid controller reading. See [Automatic Centre Calibration](#automatic-centre-calibration).
 
@@ -74,7 +75,7 @@ With the built-in defaults, each axis gets its own dead zone around its measured
 
 ### Guided Calibration
 
-1. Put only `cal=guided` in `ux0:data/Happysticks/config.txt`, then reboot and open a controller tester.
+1. Put only `cal=guided` in the optional `Happysticks.cfg` shown above, then reboot and open a controller tester.
 2. Move both sticks, release them, then press **Start + Select** together. Leave the sticks untouched for at least half a second.
 3. Repeat step 2 from different directions until you have pressed the chord four times. Release both buttons between captures. Each capture takes five readings and calibration finishes after 20 readings.
 
@@ -82,7 +83,7 @@ Guided mode uses the same adaptive mapping, based on all four captures. To try a
 
 ### Boot Log
 
-For startup diagnostics, Happysticks writes `ux0:Happysticks/boot.log` with the config source and the result of each hook installation. An absent log can mean taiHEN never reached the module entry point or the volume was unavailable or unwritable. If boot hangs, hold L while powering on to skip taiHEN plugins, then remove the Happysticks entry.
+Happysticks records the settings path and the result of each hook installation in `boot.log`. It writes to `ur0:tai/Happysticks/boot.log` if an SKPRX exists at the internal install path. Otherwise it writes to `ux0:Happysticks/boot.log`. An absent log can mean taiHEN never reached the module entry point or the volume was unavailable or unwritable. If boot hangs, hold L while powering on to skip taiHEN plugins, then remove the Happysticks entry.
 
 For about the first minute after the plugin loads, the log records calibration samples, calculated centres and dead zones, and up to 20 snapshots per second from active controller hooks. Raw and processed axes appear in left X, left Y, right X, right Y order. Open the tester promptly after boot if you want to capture a guided session in the log. Guided captures still work after logging ends.
 
@@ -381,7 +382,7 @@ If having trouble reaching Full Up/Down/Left/Right (0 or 255), for example, cann
 
 * Added automatic and guided centre calibration with adaptive dead zones on each axis.
 * Made guided calibration repeatable during the same session.
-* Added startup and controller diagnostics to `ux0:Happysticks/boot.log`.
+* Added support for internal or user storage installations, with an optional `Happysticks.cfg` and a boot log.
 
 ### AnalogsEnhancerKai upstream
 

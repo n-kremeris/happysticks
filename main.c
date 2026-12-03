@@ -62,8 +62,15 @@ static CalibrationSample calibrationTrace[GUIDED_SAMPLES];
 static HookSnapshot hookTrace[2];
 static int hookTraceLock;
 
+static const char *const configPaths[] = {
+    "ur0:tai/Happysticks/Happysticks.cfg",
+    "ux0:Happysticks/Happysticks.cfg",
+    "ux0:data/Happysticks/config.txt"
+};
+static const char *bootLogPath = "ux0:Happysticks/boot.log";
+
 static void logBoot(const char *message, int truncate) {
-    SceUID fd = ksceIoOpen("ux0:Happysticks/boot.log",
+    SceUID fd = ksceIoOpen(bootLogPath,
         SCE_O_WRONLY | SCE_O_CREAT | (truncate ? SCE_O_TRUNC : SCE_O_APPEND), 0666);
     if (fd >= 0) {
         ksceIoWrite(fd, message, strlen(message));
@@ -515,9 +522,18 @@ static int parseConfig(const char *buffer, Config *result) {
 static void loadConfig(void) {
     char buffer[64];
     config = defaultConfig;
-    SceUID fd = ksceIoOpen("ux0:data/Happysticks/config.txt", SCE_O_RDONLY, 0);
+    guidedCalibration = 0;
+    unsigned source;
+    SceUID fd = -1;
+    for (source = 0; source < sizeof(configPaths) / sizeof(configPaths[0]); source++) {
+        fd = ksceIoOpen(configPaths[source], SCE_O_RDONLY, 0);
+        if (fd >= 0) break;
+    }
     int loaded = 0;
     if (fd >= 0) {
+        char message[80];
+        snprintf(message, sizeof(message), "config: %s\n", configPaths[source]);
+        logBoot(message, 0);
         int bytes = ksceIoRead(fd, buffer, sizeof(buffer));
         ksceIoClose(fd);
         if (bytes > 0 && bytes < sizeof(buffer) && !memchr(buffer, 0, bytes)) {
@@ -580,7 +596,12 @@ int ksceCtrlReadBufferPositive_patched(int port, SceCtrlData *ctrl, int count) {
 
 int _start(SceSize argc, const void *args) __attribute__((weak, alias("module_start")));
 int module_start(SceSize argc, const void *args) {
-    ksceIoMkdir("ux0:Happysticks", 0777);
+    SceIoStat stat;
+    if (ksceIoGetstat("ur0:tai/Happysticks/Happysticks.skprx", &stat) >= 0) {
+        bootLogPath = "ur0:tai/Happysticks/boot.log";
+    } else {
+        ksceIoMkdir("ux0:Happysticks", 0777);
+    }
     logBoot("module_start\n", 1);
     loadConfig();
 
