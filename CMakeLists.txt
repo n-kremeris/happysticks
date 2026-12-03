@@ -8,7 +8,7 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
 endif()
 
-project(AnalogsEnhancer)
+project(Happysticks)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O3 -std=gnu99")
@@ -23,12 +23,12 @@ link_directories(
 
 add_definitions(-DRELEASE)
 
-add_executable(AnalogsEnhancer
+add_executable(Happysticks
   main.c
   math.c
 )
 
-target_link_libraries(AnalogsEnhancer
+target_link_libraries(Happysticks
   taihenForKernel_stub
   SceLibKernel_stub
   SceIofilemgrForDriver_stub
@@ -36,10 +36,10 @@ target_link_libraries(AnalogsEnhancer
   gcc
 )
 
-set_target_properties(AnalogsEnhancer
+set_target_properties(Happysticks
   PROPERTIES LINK_FLAGS "-nostdlib"
 )
 
-vita_create_self(AnalogsEnhancerKai.skprx AnalogsEnhancer
-  CONFIG ${CMAKE_SOURCE_DIR}/AnalogsEnhancer.yml
+vita_create_self(Happysticks.skprx Happysticks
+  CONFIG ${CMAKE_SOURCE_DIR}/Happysticks.yml
 )

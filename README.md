@@ -1,4 +1,4 @@
-# [AnalogsEnhancerKai](https://github.com/t0mizwf26/AnalogsEnhancerKai/) for PS Vita (v1.2.0)
+# Happysticks for PS Vita (based on AnalogsEnhancerKai v1.2.0)
 
 A fork of PS Vita kernel plugin [Rinnegatamante](https://github.com/Rinnegatamante)/[AnalogsEnhancer](https://github.com/Rinnegatamante/AnalogsEnhancer)  
 By [t0mizwf26](https://github.com/t0mizwf26) & [yakit4k0](https://github.com/yakit4k0) (u/Yakitako-Kun)  
@@ -25,23 +25,15 @@ With "Outer Dead Zone" idea from u/lizin5ths (fork [Haasman0 / AnalogsEnhancer](
 
 ## How to Use
 
-1. Copy **AnalogsEnhancerKai.skprx** into **ur0:tai/**
-2. Customise **AnalogsEnhancerKai's config.txt** config file
-3. Copy **config.txt** into **ux0:data/AnalogsEnhancerKai**
-> Alternatively, if you prefer to use **ur0:tai/** instead:  
->  
-> Rename **config.txt** to **AnaEnKaiCfg.txt**  
-> Copy **AnaEnKaiCfg.txt** directly into **ur0:tai/**  
->  
-> **( !! Handle "ur0:tai/", or anything "ur0:" with Caution !! )**  
-> ( If both **ur0:tai/AnaEnKaiCfg.txt** & **ux0:data/AnalogsEnhancerKai/config.txt** are present, will use **AnaEnKaiCfg.txt** )  
-4. Edit **ur0:tai/config.txt**, add the following, and save
+1. Copy **Happysticks.skprx** into **ur0:tai/**
+2. Create **ux0:data/Happysticks/config.txt** and customise its settings
+3. Edit **ur0:tai/config.txt**, add the following, and save
 ```
-# AnalogsEnhancerKai
+# Happysticks
 *KERNEL
-ur0:tai/AnalogsEnhancerKai.skprx
+ur0:tai/Happysticks.skprx
 ```
-5. Reboot PS Vita _(Reboot also required after config changes)_
+4. Reboot PS Vita _(Reboot also required after config changes)_
 
 <p align="right"><a href="#quick-jump">Back to Top</a></p>
 
@@ -182,7 +174,7 @@ Please allow me to quote from [Rinnegatamante](https://github.com/Rinnegatamante
 > "In ANALOG mode (used even in several commercial games as well as PSP and PSX titles), max range of analogs is reduced thus making analogs feel less reactive."  
 
 It's a very nice feature but might ["causes issues in some games"](https://github.com/Rinnegatamante/AnalogsEnhancer/issues/2).  
-So it's disabled by default in AnalogsEnhancerKai.  
+So it's disabled by default in Happysticks.
 If needed, please re-enable it manually (by changing that last **n** into **y**).  
 
 <p align="right"><a href="#quick-jump">Back to Top</a></p>
@@ -213,7 +205,7 @@ The **Minimum** is **1** and the **Maximum** is **42** (Answer to the Ultimate Q
 > For example, if you find **"d=42"** works best for **Adrenaline**, leaving it at 42 will cause other games to reach diagonal Max too early.  
 > Since those games might work best with **"d=0"**.  
 
-> There's **no** plan to implement "per-game profile" for AnalogsEnhancerKai.  
+> There's **no** plan to implement "per-game profile" for Happysticks.
 
 #### 6.3) Some more details about Diagonal Scaling
 
@@ -341,7 +333,7 @@ If having trouble reaching Full Up/Down/Left/Right (0 or 255), for example, cann
     * Config structure changed again for **DS**, please update your config file to v1.2.0
 * 1.1.0 (2025-08-01)
     * Add new **Slow Mode** feature for better low-magnitude stick movement
-    * Can use either **ur0:tai** or **ux0:data/AnalogsEnhancerKai** as config file folder
+    * Can use either **ur0:tai** or **ux0:data/AnalogsEnhancerKai** as config file folder (upstream version)
     * Config structure changed and is no longer compatible with older versions
 * 1.0.1 (2025-07-27)
     * Initial Release

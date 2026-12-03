@@ -260,22 +260,12 @@ void patchData(uint8_t *data) {
 
 void loadConfig(void) {
 
-    // load config file AnaEnKaiCfg.txt from ur0:tai
-    SceUID fd = ksceIoOpen("ur0:/tai/AnaEnKaiCfg.txt", SCE_O_RDONLY, 0777);
+    ksceIoMkdir("ux0:data/Happysticks", 0777);
+    SceUID fd = ksceIoOpen("ux0:/data/Happysticks/config.txt", SCE_O_RDONLY, 0777);
     if (fd >= 0){
         ksceIoRead(fd, buffer, 64);
         ksceIoClose(fd);
-    }else {
-        // no config in ur0:tai, check config.txt from ux0:data/AnalogsEnhancerKai
-        // in case folder doesn't exist
-        ksceIoMkdir("ux0:data/AnalogsEnhancerKai", 0777);
-        fd = ksceIoOpen("ux0:/data/AnalogsEnhancerKai/config.txt", SCE_O_RDONLY, 0777);
-        if (fd >= 0){
-            ksceIoRead(fd, buffer, 64);
-            ksceIoClose(fd);
-        }else sprintf(buffer, "l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0");
-        // if no config file present, use default, everything off
-    }
+    } else sprintf(buffer, "l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0");
     sscanf(buffer, "l=%lu,%lu,%c,s=%lu,%lu;r=%lu,%lu,%c,s=%lu,%lu;%c;d=%lu", &deadzoneLeft, &deadzoneOuterLeft, &rescaleLeft, &slowTravelLeft, &slowMaxLeft, &deadzoneRight, &deadzoneOuterRight, &rescaleRight, &slowTravelRight, &slowMaxRight, &widePatch, &diagonalScale);
 
     // config explained
