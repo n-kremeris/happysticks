@@ -32,6 +32,7 @@ target_link_libraries(Happysticks
   taihenForKernel_stub
   SceLibKernel_stub
   SceIofilemgrForDriver_stub
+  SceThreadmgrForDriver_stub
   k
   gcc
 )

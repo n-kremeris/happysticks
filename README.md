@@ -1,7 +1,10 @@
-# Happysticks for PS Vita (based on AnalogsEnhancerKai v1.2.0)
+# Happysticks for PS Vita
 
-A fork of PS Vita kernel plugin [Rinnegatamante](https://github.com/Rinnegatamante)/[AnalogsEnhancer](https://github.com/Rinnegatamante/AnalogsEnhancer)  
-By [t0mizwf26](https://github.com/t0mizwf26) & [yakit4k0](https://github.com/yakit4k0) (u/Yakitako-Kun)  
+Based on [AnalogsEnhancerKai](https://github.com/t0mizwf26/AnalogsEnhancerKai) v1.2.0, itself a fork of [Rinnegatamante/AnalogsEnhancer](https://github.com/Rinnegatamante/AnalogsEnhancer).
+
+Happysticks learns a centre and dead zone for each stick axis while preserving the full 0–255 output range. Use automatic calibration at startup or guided calibration if a stick settles in different positions after movement.
+
+Original AnalogsEnhancerKai by [t0mizwf26](https://github.com/t0mizwf26) and [yakit4k0](https://github.com/yakit4k0) (u/Yakitako-Kun).
 
 With new features like **Outer Dead Zone**, **Slow Mode**, etc.  
 
@@ -10,7 +13,11 @@ With "Outer Dead Zone" idea from u/lizin5ths (fork [Haasman0 / AnalogsEnhancer](
 
 ## Quick Jump
 * [How to Use](#how-to-use)
+* [Build from Source](#build-from-source)
 * Features Explained
+  * [Automatic Centre Calibration](#automatic-centre-calibration)
+  * [Guided Calibration](#guided-calibration)
+  * [Boot Log](#boot-log)
   * [1) Introduction](#1-introduction)
   * [2) Inner Dead Zone](#2-inner-dead-zone)
   * [3) Outer Dead Zone](#3-outer-dead-zone)
@@ -25,27 +32,69 @@ With "Outer Dead Zone" idea from u/lizin5ths (fork [Haasman0 / AnalogsEnhancer](
 
 ## How to Use
 
-1. Copy **Happysticks.skprx** into **ur0:tai/**
-2. Create **ux0:data/Happysticks/config.txt** and customise its settings
-3. Edit **ur0:tai/config.txt**, add the following, and save
+1. Copy **Happysticks.skprx** to **ux0:Happysticks/Happysticks.skprx**.
+2. Leave **ux0:data/Happysticks/config.txt** absent to use automatic calibration with adaptive dead zones. Create it only if you want guided calibration or custom radial settings.
+3. In your active taiHEN config, replace the old Happysticks entry under `*KERNEL` with the line below. If a storage plugin mounts `ux0:`, place Happysticks after it.
 ```
 # Happysticks
 *KERNEL
-ur0:tai/Happysticks.skprx
+ux0:Happysticks/Happysticks.skprx
 ```
 4. Reboot PS Vita _(Reboot also required after config changes)_
 
+Leave both sticks untouched when opening the first app that reads analogue input. Automatic calibration starts with the first valid controller reading. See [Automatic Centre Calibration](#automatic-centre-calibration).
+
 <p align="right"><a href="#quick-jump">Back to Top</a></p>
+
+## Build from Source
+
+Install VitaSDK with the `taihen` and `libk` packages, then run these commands from the repository root with `VITASDK` set and `$VITASDK/bin` on your `PATH`:
+
+```sh
+cmake -S . -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build build
+```
+
+The plugin is written to `build/Happysticks.skprx`. To check the calibration mapping on a host with a C compiler:
+
+```sh
+cc -std=c99 -Wall -Wextra -Werror test_calibration.c -o /tmp/happysticks-test
+/tmp/happysticks-test
+```
 
 ## Features Explained
 
+### Automatic Centre Calibration
+
+Happysticks samples the raw positions of both sticks ten times, at least 50 ms apart, starting 50 ms after the first valid controller reading. It averages each stick's X and Y axes separately and maps each measured resting position to 127. Each side of each axis is scaled independently, so raw 0 and 255 still map to 0 and 255. For example, a stick resting at (100,130) is mapped to (127,127) without losing either endpoint.
+
+Automatic calibration runs once per plugin load and starts when port 0 provides valid timestamps. Keep both sticks released until it finishes. Sleep and wake keep the current calibration.
+
+With the built-in defaults, each axis gets its own dead zone around its measured centre. Happysticks takes the largest sampled deviation from each centre, adds two raw units, and caps the radius at 16. Beyond the dead zone, output scales from 127 toward 0 or 255. The endpoints stay reachable. Axes that average exactly 0 or 255 pass through because they have no usable range on one side of centre. An existing settings line still uses its configured radial dead zones after recentering.
+
+### Guided Calibration
+
+1. Put only `cal=guided` in `ux0:data/Happysticks/config.txt`, then reboot and open a controller tester.
+2. Move both sticks, release them, then press **Start + Select** together. Leave the sticks untouched for at least half a second.
+3. Repeat step 2 from different directions until you have pressed the chord four times. Release both buttons between captures. Each capture takes five readings and calibration finishes after 20 readings.
+
+Guided mode uses the same adaptive mapping, based on all four captures. To try again during the same session, press **Start + Select** after releasing the sticks. That begins a fresh set of four captures. The previous mapping stays active until all four new captures finish. Repeat the procedure after a reboot, or remove the settings file to return to automatic startup calibration.
+
+### Boot Log
+
+For startup diagnostics, Happysticks writes `ux0:Happysticks/boot.log` with the config source and the result of each hook installation. An absent log can mean taiHEN never reached the module entry point or the volume was unavailable or unwritable. If boot hangs, hold L while powering on to skip taiHEN plugins, then remove the Happysticks entry.
+
+For about the first minute after the plugin loads, the log records calibration samples, calculated centres and dead zones, and up to 20 snapshots per second from active controller hooks. Raw and processed axes appear in left X, left Y, right X, right Y order. Open the tester promptly after boot if you want to capture a guided session in the log. Guided captures still work after logging ends.
+
 ### 1) Introduction
 
-If .txt config file is missing, the following default config will be used instead.  
-``l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0``  
-Which means every feature offered by this plugin is turned **OFF**.  
+If the config file is missing, unreadable, empty, or malformed, Happysticks uses adaptive calibration. While it waits for the samples, it uses a radial dead zone of 5 on each stick. To keep the fixed radial dead zone after calibration, put this settings line in the file:
+``l=5,127,n,s=0,0;r=5,127,n,s=0,0;n;d=0``
+With this settings line, values within 5 units of each calibrated centre are held at (127,127). To disable the inner dead zones, set both first numbers to `0`.
 
-![l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0](https://github.com/user-attachments/assets/cbbc77b9-c68d-4d90-894b-51e2ba738a12)  
+The following image illustrates the old all-off config, rather than Happysticks' current default:
+
+![l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0](https://github.com/user-attachments/assets/cbbc77b9-c68d-4d90-894b-51e2ba738a12)
 
 <p align="right"><a href="#quick-jump">Back to Top</a></p>
 
@@ -247,27 +296,27 @@ Unlike Dead Zone, **Diagonal Scaling** only makes adjustments for diagonal direc
 
 > PS Vita reboot is **REQUIRED** after config changes.
 
-``l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0``  
+``l=5,127,n,s=0,0;r=5,127,n,s=0,0;n;d=0``
 
 Break it into 4 sections:  
 
 | Section       | Content          |
 | ------------- | ---------------- |
-| Left Stick    | l=0,127,n,s=0,0; |
-| Right Stick   | r=0,127,n,s=0,0; |
+| Left Stick    | l=5,127,n,s=0,0; |
+| Right Stick   | r=5,127,n,s=0,0; |
 | ------------- | ---------------- |
 | ANALOG_WIDE   | n;               |
 | ------------- | ---------------- |
 | Diag. Scaling | d=0              |
 
 Now, we could see **Left Stick** and **Right Stick** configs sharing the same structure:  
-``l(/r)=0,127,n,s=0,0;``  
+``l(/r)=5,127,n,s=0,0;``
 
 Each part means:  
 
 | Config       | Meaning                                       |
 | ------------ | --------------------------------------------- |
-| l(/r)=0,127, | Inner Dead Zone, Outer Dead Zone              |
+| l(/r)=5,127, | Inner Dead Zone, Outer Dead Zone              |
 | n,           | Rescaling (y=ON ; n=OFF)                      |
 | s=0,0;       | Slow Mode Range, Slow Mode Max Output         |
 | ------------ | --------------------------------------------- |
@@ -328,6 +377,14 @@ If having trouble reaching Full Up/Down/Left/Right (0 or 255), for example, cann
 
 ## Version History
 
+### Happysticks
+
+* Added automatic and guided centre calibration with adaptive dead zones on each axis.
+* Made guided calibration repeatable during the same session.
+* Added startup and controller diagnostics to `ux0:Happysticks/boot.log`.
+
+### AnalogsEnhancerKai upstream
+
 * 1.2.0 (2025-08-04)
     * Add new **Diagonal Scaling (DS)** feature for fixing inability to reach diagonal Max output in some games
     * Config structure changed again for **DS**, please update your config file to v1.2.0
@@ -344,7 +401,7 @@ If having trouble reaching Full Up/Down/Left/Right (0 or 255), for example, cann
 
 ## License
 
-See the LICENSE.md file for details.  
+See [LICENSE.txt](LICENSE.txt) for the GPLv3 license.
 
 <p align="right"><a href="#quick-jump">Back to Top</a></p>
 

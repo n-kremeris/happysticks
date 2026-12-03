@@ -4,17 +4,72 @@
 #include <libk/stdio.h>
 #include <libk/stdlib.h>
 #include <math.h>
+#include "calibration.h"
 
 #define HOOKS_NUM   3  // Hooked functions num
+#define STARTUP_SAMPLES 10
+#define GUIDED_BATCH 5
+#define GUIDED_SAMPLES (4 * GUIDED_BATCH)
 
 static uint8_t current_hook = 0;
 static SceUID hooks[HOOKS_NUM];
 static tai_hook_ref_t refs[HOOKS_NUM];
 
-static uint32_t deadzoneLeft, deadzoneOuterLeft, slowTravelLeft, slowMaxLeft, deadzoneRight, deadzoneOuterRight, slowTravelRight, slowMaxRight, diagonalScale;
-static char buffer[64];
-static char rescaleLeft, rescaleRight, widePatch;
-static uint8_t apply_wide_patch = 0;
+typedef struct {
+    unsigned leftInner, leftOuter, leftSlowRange, leftSlowMax;
+    unsigned rightInner, rightOuter, rightSlowRange, rightSlowMax;
+    unsigned diagonal;
+    char leftRescale, rightRescale, wide;
+} Config;
+
+static const Config defaultConfig = {
+    .leftInner = 5, .rightInner = 5, .leftOuter = 127, .rightOuter = 127,
+    .leftRescale = 'n', .rightRescale = 'n', .wide = 'n'
+};
+static Config config;
+static int adaptiveCalibration;
+static int guidedCalibration;
+static unsigned requiredSamples = STARTUP_SAMPLES;
+
+static uint32_t centerSums[4];
+static uint8_t centers[4] = {127, 127, 127, 127};
+static uint8_t axisDeadZones[4];
+static uint32_t activeMapping[2];
+static unsigned calibrationRound;
+static uint8_t centerSamples = 0;
+static uint64_t nextCenterSample = 0;
+static volatile int centerSamplingLock = 0;
+static int guideChordHeld;
+static int guideCapturing;
+static SceUID diagnosticThread = -1;
+static unsigned diagnosticsActive;
+static unsigned diagnosticsStop;
+
+typedef struct {
+    uint64_t timestamp;
+    uint8_t axes[4];
+} CalibrationSample;
+
+typedef struct {
+    unsigned calls;
+    unsigned valid;
+    int port, result, count;
+    uint64_t timestamp;
+    uint8_t raw[4], output[4];
+} HookSnapshot;
+
+static CalibrationSample calibrationTrace[GUIDED_SAMPLES];
+static HookSnapshot hookTrace[2];
+static int hookTraceLock;
+
+static void logBoot(const char *message, int truncate) {
+    SceUID fd = ksceIoOpen("ux0:Happysticks/boot.log",
+        SCE_O_WRONLY | SCE_O_CREAT | (truncate ? SCE_O_TRUNC : SCE_O_APPEND), 0666);
+    if (fd >= 0) {
+        ksceIoWrite(fd, message, strlen(message));
+        ksceIoClose(fd);
+    }
+}
 
 static void (*patchFuncLeft)(uint8_t *x, uint8_t *y, int dead, int deadOuter, int slowTrv, int slowMax, int diagScale);
 static void (*patchFuncRight)(uint8_t *x, uint8_t *y, int dead, int deadOuter, int slowTrv, int slowMax, int diagScale);
@@ -187,18 +242,20 @@ void deadzoneAnalogs(uint8_t *x, uint8_t *y, int dead, int deadOuter, int slowTr
     // if both deadzones are off, return
     if (dead == 0 && deadOuter == 127) return;
 
-    // [step 3] check if stick within inner deadzone range
-
-    float analogX = (float) *x - 127.0f;
-    float analogY = (float) *y - 127.0f;
-    float magnitude = sqrt(analogX * analogX + analogY * analogY);
-    float deadZone = (float) dead;
-    // for deadzoneAnalogs(), use "<" instead of "<=", since "deadOuter >= dead"
-    if (magnitude < deadZone){
+    int deltaX = (int)*x - 127;
+    int deltaY = (int)*y - 127;
+    int distanceSquared = deltaX * deltaX + deltaY * deltaY;
+    int innerSquared = dead * dead;
+    int outer = deadOuter < dead ? dead : deadOuter;
+    if (distanceSquared < innerSquared ||
+        (distanceSquared == innerSquared && outer != dead)) {
         *x = 127;
         *y = 127;
         return;
     }
+
+    if (deadOuter == 127 && slowTrv == 0) return;
+    float magnitude = sqrt(distanceSquared);
 
     // [step 4] check if stick within slow mode range
 
@@ -225,88 +282,283 @@ void deadzoneAnalogs(uint8_t *x, uint8_t *y, int dead, int deadOuter, int slowTr
         // check magnitude > 0.0f to prevent division-by-zero edge-case bug
         if (magnitude > 0.0f && magnitude <= slowZoneEnd) {
             float scalingFactor = slowMaximum / magnitude;
-            *x = (uint8_t) ((scalingFactor * analogX) + 127.0f);
-            *y = (uint8_t) ((scalingFactor * analogY) + 127.0f);
+            *x = (uint8_t) ((scalingFactor * deltaX) + 127.0f);
+            *y = (uint8_t) ((scalingFactor * deltaY) + 127.0f);
             return;
         }
     }
     
-    // [step 5] outer deadzone (convert output to 8-way) for deadzoneAnalogs()
-
-    float deadZoneOuter = (float) deadOuter;
-
-    // if outer daedzone = on
-    if (deadOuter != 127){
-        // convert output to 8-way
-        if (magnitude >= deadZoneOuter){
-            // 127 +/- 49 = 176 & 78, 127*sin(22.5deg) almost = 49
-            if (*x >= 176) *x = 255;
-            else if (*x <= 78) *x = 0;
-            else *x = 127;
-            if (*y >= 176) *y = 255;
-            else if (*y <= 78) *y = 0;
-            else *y = 127;
-            return;
-        }
+    if (deadOuter != 127 && distanceSquared >= deadOuter * deadOuter) {
+        int absX = deltaX < 0 ? -deltaX : deltaX;
+        int absY = deltaY < 0 ? -deltaY : deltaY;
+        // The boundary between cardinal and diagonal directions is tan(22.5 degrees).
+        *x = absX * 10000 >= absY * 4142 ? (deltaX < 0 ? 0 : 255) : 127;
+        *y = absY * 10000 >= absX * 4142 ? (deltaY < 0 ? 0 : 255) : 127;
     }
-    // return, no change made (current input not within inner dz, outer dz, and slow mode's range)
-    return;
 }
 
 void patchData(uint8_t *data) {
-    patchFuncLeft(&data[12], &data[13], deadzoneLeft, deadzoneOuterLeft, slowTravelLeft, slowMaxLeft, diagonalScale);
-    patchFuncRight(&data[14], &data[15], deadzoneRight, deadzoneOuterRight, slowTravelRight, slowMaxRight, diagonalScale);
+    if (adaptiveCalibration) {
+        uint32_t left = __atomic_load_n(&activeMapping[0], __ATOMIC_ACQUIRE);
+        if (left) {
+            uint32_t right = __atomic_load_n(&activeMapping[1], __ATOMIC_RELAXED);
+            data[12] = recenterWithDeadZone(data[12], left, left >> 16);
+            data[13] = recenterWithDeadZone(data[13], left >> 8, left >> 24);
+            data[14] = recenterWithDeadZone(data[14], right, right >> 16);
+            data[15] = recenterWithDeadZone(data[15], right >> 8, right >> 24);
+            return;
+        }
+    } else if (__atomic_load_n(&centerSamples, __ATOMIC_ACQUIRE) == requiredSamples) {
+        for (int axis = 0; axis < 4; axis++) data[12 + axis] = recenterAxis(data[12 + axis], centers[axis]);
+    }
+    patchFuncLeft(&data[12], &data[13], config.leftInner, config.leftOuter, config.leftSlowRange, config.leftSlowMax, config.diagonal);
+    patchFuncRight(&data[14], &data[15], config.rightInner, config.rightOuter, config.rightSlowRange, config.rightSlowMax, config.diagonal);
 }
 
-void loadConfig(void) {
+void sampleCenter(const SceCtrlData *ctrl) {
+    // Early digital reads can return a negative timestamp and placeholder axes.
+    if (ctrl->timeStamp == 0 || ctrl->timeStamp > INT64_MAX) return;
+    if ((!guidedCalibration &&
+         __atomic_load_n(&centerSamples, __ATOMIC_ACQUIRE) == requiredSamples) ||
+        __sync_lock_test_and_set(&centerSamplingLock, 1)) return;
+    unsigned samples = __atomic_load_n(&centerSamples, __ATOMIC_RELAXED);
+    if (guidedCalibration) {
+        unsigned chord = SCE_CTRL_START | SCE_CTRL_SELECT;
+        int held = (ctrl->buttons & chord) == chord;
+        if (held && !guideChordHeld && !guideCapturing) {
+            if (samples == requiredSamples) {
+                memset(centerSums, 0, sizeof(centerSums));
+                samples = 0;
+                calibrationRound++;
+                __atomic_store_n(&centerSamples, 0, __ATOMIC_RELAXED);
+            }
+            guideCapturing = 1;
+            nextCenterSample = ctrl->timeStamp + 50000;
+        }
+        guideChordHeld = held;
+        if (!guideCapturing) goto unlock;
+    }
+    if (samples == requiredSamples) goto unlock;
+    if (nextCenterSample == 0) nextCenterSample = ctrl->timeStamp + 50000;
+    if (ctrl->timeStamp >= nextCenterSample) {
+        const uint8_t *data = (const uint8_t *)ctrl;
+        for (int axis = 0; axis < 4; axis++) centerSums[axis] += data[12 + axis];
+        calibrationTrace[samples].timestamp = ctrl->timeStamp;
+        memcpy(calibrationTrace[samples].axes, data + 12, 4);
+        nextCenterSample = ctrl->timeStamp + 50000;
+        samples++;
+        if (guidedCalibration && samples % GUIDED_BATCH == 0) guideCapturing = 0;
+        if (samples == requiredSamples) {
+            for (int axis = 0; axis < 4; axis++) {
+                unsigned rounding = adaptiveCalibration ? samples / 2 : 0;
+                centers[axis] = (centerSums[axis] + rounding) / samples;
+                if (!adaptiveCalibration) continue;
+                uint8_t minimum = centers[axis], maximum = centers[axis];
+                for (unsigned i = 0; i < samples; i++) {
+                    uint8_t value = calibrationTrace[i].axes[axis];
+                    if (value < minimum) minimum = value;
+                    if (value > maximum) maximum = value;
+                }
+                axisDeadZones[axis] = adaptiveRadius(centers[axis], minimum, maximum);
+            }
+            if (adaptiveCalibration) {
+                // Publish both axes of each stick together.
+                for (int stick = 1; stick >= 0; stick--) {
+                    int axis = 2 * stick;
+                    uint32_t mapping = centers[axis] | ((uint32_t)centers[axis + 1] << 8) |
+                        ((uint32_t)axisDeadZones[axis] << 16) | ((uint32_t)axisDeadZones[axis + 1] << 24);
+                    __atomic_store_n(&activeMapping[stick], mapping, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        __atomic_store_n(&centerSamples, samples, __ATOMIC_RELEASE);
+    }
+unlock:
+    __sync_lock_release(&centerSamplingLock);
+}
 
-    ksceIoMkdir("ux0:data/Happysticks", 0777);
-    SceUID fd = ksceIoOpen("ux0:/data/Happysticks/config.txt", SCE_O_RDONLY, 0777);
-    if (fd >= 0){
-        ksceIoRead(fd, buffer, 64);
+static void processController(int hook, int port, SceCtrlData *ctrl, int count, int ret) {
+    int valid = ctrl && ret > 0 && ret <= count;
+    int trace = __atomic_load_n(&diagnosticsActive, __ATOMIC_RELAXED);
+    uint8_t raw[4] = {0};
+    SceCtrlData *sample = valid ? &ctrl[ret - 1] : NULL;
+    if (sample) {
+        if (trace) memcpy(raw, (uint8_t *)sample + 12, sizeof(raw));
+        if (port == 0) sampleCenter(sample);
+        for (int i = 0; i < ret; i++) patchData((uint8_t *)&ctrl[i]);
+    }
+    if (trace && !__sync_lock_test_and_set(&hookTraceLock, 1)) {
+        HookSnapshot *entry = &hookTrace[hook];
+        entry->calls++;
+        entry->port = port;
+        entry->result = ret;
+        entry->count = count;
+        if (sample) {
+            entry->valid++;
+            entry->timestamp = sample->timeStamp;
+            memcpy(entry->raw, raw, sizeof(raw));
+            memcpy(entry->output, (uint8_t *)sample + 12, sizeof(entry->output));
+        }
+        __sync_lock_release(&hookTraceLock);
+    }
+}
+
+static void appendDiagnostic(char batch[4096], size_t *used, const char *line) {
+    size_t length = strlen(line);
+    if (*used + length >= 4096) {
+        logBoot(batch, 0);
+        *used = 0;
+    }
+    memcpy(batch + *used, line, length + 1);
+    *used += length;
+}
+
+static int writeDiagnostics(SceSize argc, void *args) {
+    unsigned logged = 0;
+    unsigned loggedRound = 0;
+    unsigned lastCalls[2] = {0, 0};
+    size_t used = 0;
+    char batch[4096];
+    char line[224];
+    logBoot("calibration diagnostics started\n", 0);
+    for (unsigned tick = 1; tick <= 1200; tick++) {
+        ksceKernelDelayThread(50000);
+        if (__atomic_load_n(&diagnosticsStop, __ATOMIC_RELAXED)) break;
+        unsigned samples = __atomic_load_n(&centerSamples, __ATOMIC_ACQUIRE);
+        CalibrationSample pending[GUIDED_SAMPLES];
+        uint8_t loggedCenters[4], loggedZones[4];
+        unsigned first = 0, count = 0;
+        int newRound = 0;
+        if (!__sync_lock_test_and_set(&centerSamplingLock, 1)) {
+            samples = __atomic_load_n(&centerSamples, __ATOMIC_RELAXED);
+            if (calibrationRound != loggedRound) {
+                loggedRound = calibrationRound;
+                logged = 0;
+                newRound = 1;
+            }
+            first = logged;
+            count = samples - logged;
+            memcpy(pending, calibrationTrace + logged, count * sizeof(*pending));
+            memcpy(loggedCenters, centers, sizeof(loggedCenters));
+            memcpy(loggedZones, axisDeadZones, sizeof(loggedZones));
+            logged = samples;
+            __sync_lock_release(&centerSamplingLock);
+        }
+        if (newRound) appendDiagnostic(batch, &used, "guided recalibration started\n");
+        for (unsigned i = 0; i < count; i++) {
+            const CalibrationSample *sample = &pending[i];
+            unsigned number = first + i + 1;
+            snprintf(line, sizeof(line), "sample %u stamp=%08x%08x raw=%u,%u,%u,%u\n",
+                number, (unsigned)(sample->timestamp >> 32), (unsigned)sample->timestamp,
+                (unsigned)sample->axes[0], (unsigned)sample->axes[1],
+                (unsigned)sample->axes[2], (unsigned)sample->axes[3]);
+            appendDiagnostic(batch, &used, line);
+            if (number == requiredSamples) {
+                snprintf(line, sizeof(line), "calibration complete, centres=%u,%u,%u,%u axis dead zones=%u,%u,%u,%u\n",
+                    (unsigned)loggedCenters[0], (unsigned)loggedCenters[1],
+                    (unsigned)loggedCenters[2], (unsigned)loggedCenters[3],
+                    (unsigned)loggedZones[0], (unsigned)loggedZones[1],
+                    (unsigned)loggedZones[2], (unsigned)loggedZones[3]);
+                appendDiagnostic(batch, &used, line);
+            }
+        }
+        HookSnapshot snapshots[2];
+        if (!__sync_lock_test_and_set(&hookTraceLock, 1)) {
+            memcpy(snapshots, hookTrace, sizeof(snapshots));
+            __sync_lock_release(&hookTraceLock);
+            for (unsigned i = 0; i < 2; i++) {
+                const HookSnapshot *entry = &snapshots[i];
+                if (entry->calls == lastCalls[i] && tick % 40 != 0) continue;
+                lastCalls[i] = entry->calls;
+                snprintf(line, sizeof(line),
+                    "%ums %s samples=%u calls=%u valid=%u last port=%d ret=%d count=%d last valid stamp=%08x%08x raw=%u,%u,%u,%u out=%u,%u,%u,%u\n",
+                    tick * 50, i == 0 ? "peek" : "read", samples, entry->calls, entry->valid,
+                    entry->port, entry->result, entry->count,
+                    (unsigned)(entry->timestamp >> 32), (unsigned)entry->timestamp,
+                    (unsigned)entry->raw[0], (unsigned)entry->raw[1], (unsigned)entry->raw[2], (unsigned)entry->raw[3],
+                    (unsigned)entry->output[0], (unsigned)entry->output[1], (unsigned)entry->output[2], (unsigned)entry->output[3]);
+                appendDiagnostic(batch, &used, line);
+            }
+        }
+        if (used && tick % 20 == 0) {
+            logBoot(batch, 0);
+            used = 0;
+        }
+    }
+    __atomic_store_n(&diagnosticsActive, 0, __ATOMIC_RELAXED);
+    if (used) logBoot(batch, 0);
+    return 0;
+}
+
+static int parseConfig(const char *buffer, Config *result) {
+    Config parsed;
+    char extra;
+    int fields = sscanf(buffer,
+        " l=%3u,%3u,%c,s=%3u,%3u;r=%3u,%3u,%c,s=%3u,%3u;%c;d=%3u %c",
+        &parsed.leftInner, &parsed.leftOuter, &parsed.leftRescale,
+        &parsed.leftSlowRange, &parsed.leftSlowMax, &parsed.rightInner,
+        &parsed.rightOuter, &parsed.rightRescale, &parsed.rightSlowRange,
+        &parsed.rightSlowMax, &parsed.wide, &parsed.diagonal, &extra);
+    if (fields != 12 ||
+        (parsed.leftRescale != 'y' && parsed.leftRescale != 'n') ||
+        (parsed.rightRescale != 'y' && parsed.rightRescale != 'n') ||
+        (parsed.wide != 'y' && parsed.wide != 'n') ||
+        parsed.leftInner > 999 || parsed.leftOuter > 999 ||
+        parsed.leftSlowRange > 999 || parsed.leftSlowMax > 999 ||
+        parsed.rightInner > 999 || parsed.rightOuter > 999 ||
+        parsed.rightSlowRange > 999 || parsed.rightSlowMax > 999 ||
+        parsed.diagonal > 999) return 0;
+    *result = parsed;
+    return 1;
+}
+
+static void loadConfig(void) {
+    char buffer[64];
+    config = defaultConfig;
+    SceUID fd = ksceIoOpen("ux0:data/Happysticks/config.txt", SCE_O_RDONLY, 0);
+    int loaded = 0;
+    if (fd >= 0) {
+        int bytes = ksceIoRead(fd, buffer, sizeof(buffer));
         ksceIoClose(fd);
-    } else sprintf(buffer, "l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0");
-    sscanf(buffer, "l=%lu,%lu,%c,s=%lu,%lu;r=%lu,%lu,%c,s=%lu,%lu;%c;d=%lu", &deadzoneLeft, &deadzoneOuterLeft, &rescaleLeft, &slowTravelLeft, &slowMaxLeft, &deadzoneRight, &deadzoneOuterRight, &rescaleRight, &slowTravelRight, &slowMaxRight, &widePatch, &diagonalScale);
-
-    // config explained
-    //
-    // l=0,127,n,s=0,0;r=0,127,n,s=0,0;n;d=0 {
-    //     l={ left inner dz boundary (0 , 1 ~ 126 , 127) }, { left outer dz boundary (0 , 1 ~ 126 , 127) }, { use left rescaling (y/n) }
-    //     ,
-    //     s={ left slow mode boundary (0, 5 ~ "50% non-dz range") }, { left slow mode max output (0, 5 ~ "left slow mode boundary") }
-    //     ;
-    //     r={ right inner dz boundary (0 , 1 ~ 126 , 127) }, { right outer dz boundary (0 , 1 ~ 126 , 127) }, { use right rescaling (y/n) }
-    //     ,
-    //     s={ right slow mode boundary (0, 5 ~ "50% non-dz range") }, { right slow mode max output (0, 5 ~ "right slow mode boundary") }
-    //     ;
-    //     { use ANALOG_WIDE mode (y/n) }
-    //     ;
-    //     d={ diagonal scaling (0 , 1 ~ 42) }
-    // }
-    // {
-    //     inner dz boundary = 0 >> inner dz OFF ; > 126 >> always centre (x=127,y=127)
-    //     outer dz boundary = 0 or = 127 >> outer dz OFF
-    //     use rescaling >> y = yes, n = no
-    //
-    //     slow mode boundary = 0 >> slow mode OFF ; inner dz OFF && outer dz OFF >> slow mode OFF ; "50% of non-dz range" less than 5 >> slow mode OFF
-    //     slow mode max output >> when slow mode ON && slow mode max output value out of range, will auto correct to legit min or max
-    //
-    //     use ANALOG_WIDE mode >> y = yes, n = no
-    //
-    //     diagonal scaling = 0 >> diagonal scaling OFF ; require rescaleAnalogs() ; inner dz OFF && outer dz OFF >> diagonal scaling OFF
-    // }
-
-    if (rescaleLeft == 'y') patchFuncLeft = rescaleAnalogs;
-    else patchFuncLeft = deadzoneAnalogs;
-    if (rescaleRight == 'y') patchFuncRight = rescaleAnalogs;
-    else patchFuncRight = deadzoneAnalogs;
-    if (widePatch == 'y') apply_wide_patch = 1;
+        if (bytes > 0 && bytes < sizeof(buffer) && !memchr(buffer, 0, bytes)) {
+            buffer[bytes] = '\0';
+            const char *token = buffer + strspn(buffer, " \t\r\n");
+            const char guided[] = "cal=guided";
+            size_t length = sizeof(guided) - 1;
+            guidedCalibration = strncmp(token, guided, length) == 0 &&
+                token[length + strspn(token + length, " \t\r\n")] == '\0';
+            if (!guidedCalibration) loaded = parseConfig(buffer, &config);
+        }
+    }
+    adaptiveCalibration = !loaded;
+    requiredSamples = guidedCalibration ? GUIDED_SAMPLES : STARTUP_SAMPLES;
+    patchFuncLeft = config.leftRescale == 'y' ? rescaleAnalogs : deadzoneAnalogs;
+    patchFuncRight = config.rightRescale == 'y' ? rescaleAnalogs : deadzoneAnalogs;
+    logBoot(guidedCalibration ? "using guided calibration\n" :
+        loaded ? "custom config loaded\n" : "using adaptive defaults\n", 0);
 }
 
-// Simplified generic hooking functions
-void hookFunctionExport(uint32_t nid, const void *func, const char *module) {
-    hooks[current_hook] = taiHookFunctionExportForKernel(KERNEL_PID, &refs[current_hook], module, TAI_ANY_LIBRARY, nid, func);
-    current_hook++;
+static int installHook(uint32_t nid, const void *func) {
+    char message[64];
+    snprintf(message, sizeof(message), "installing SceCtrl hook %08x\n", nid);
+    logBoot(message, 0);
+    SceUID hook = taiHookFunctionExportForKernel(KERNEL_PID,
+        &refs[current_hook], "SceCtrl", TAI_ANY_LIBRARY, nid, func);
+    snprintf(message, sizeof(message), "SceCtrl hook %08x returned %08x\n",
+        nid, (unsigned)hook);
+    logBoot(message, 0);
+    if (hook < 0) return 0;
+    hooks[current_hook++] = hook;
+    return 1;
+}
+
+static int releaseHooks(void) {
+    while (current_hook > 0) {
+        unsigned index = current_hook - 1;
+        if (taiHookReleaseForKernel(hooks[index], refs[index]) < 0) return 0;
+        current_hook--;
+    }
+    return 1;
 }
 
 int ksceCtrlSetSamplingMode_patched(SceCtrlPadInputMode mode) {
@@ -316,37 +568,57 @@ int ksceCtrlSetSamplingMode_patched(SceCtrlPadInputMode mode) {
 
 int ksceCtrlPeekBufferPositive_patched(int port, SceCtrlData *ctrl, int count) {
     int ret = TAI_CONTINUE(int, refs[0], port, ctrl, count);
-    patchData((uint8_t*)ctrl);
+    processController(0, port, ctrl, count, ret);
     return ret;
 }
 
 int ksceCtrlReadBufferPositive_patched(int port, SceCtrlData *ctrl, int count) {
     int ret = TAI_CONTINUE(int, refs[1], port, ctrl, count);
-    patchData((uint8_t*)ctrl);
+    processController(1, port, ctrl, count, ret);
     return ret;
 }
 
-void _start() __attribute__ ((weak, alias ("module_start")));
+int _start(SceSize argc, const void *args) __attribute__((weak, alias("module_start")));
 int module_start(SceSize argc, const void *args) {
-
-    // Setup stuffs
+    ksceIoMkdir("ux0:Happysticks", 0777);
+    logBoot("module_start\n", 1);
     loadConfig();
 
-    // Hooking functions
-    hookFunctionExport(0xEA1D3A34, ksceCtrlPeekBufferPositive_patched, "SceCtrl");
-    hookFunctionExport(0x9B96A1AA, ksceCtrlReadBufferPositive_patched, "SceCtrl");
-    if (apply_wide_patch) hookFunctionExport(0x80F5E418, ksceCtrlSetSamplingMode_patched, "SceCtrl");
-
+    if (!installHook(0xEA1D3A34, ksceCtrlPeekBufferPositive_patched) ||
+        !installHook(0x9B96A1AA, ksceCtrlReadBufferPositive_patched) ||
+        (config.wide == 'y' &&
+         !installHook(0x80F5E418, ksceCtrlSetSamplingMode_patched))) {
+        if (releaseHooks()) {
+            logBoot("hook setup failed, released installed hooks\n", 0);
+            return SCE_KERNEL_START_FAILED;
+        }
+        logBoot("hook release failed, keeping module resident\n", 0);
+        return SCE_KERNEL_START_SUCCESS;
+    }
+    logBoot("startup complete\n", 0);
+    diagnosticThread = ksceKernelCreateThread("HappysticksLog", writeDiagnostics,
+        0x10000100, 0x4000, 0, 0, NULL);
+    if (diagnosticThread < 0) {
+        logBoot("diagnostic thread creation failed\n", 0);
+    } else {
+        __atomic_store_n(&diagnosticsActive, 1, __ATOMIC_RELAXED);
+        if (ksceKernelStartThread(diagnosticThread, 0, NULL) < 0) {
+            __atomic_store_n(&diagnosticsActive, 0, __ATOMIC_RELAXED);
+            ksceKernelDeleteThread(diagnosticThread);
+            diagnosticThread = -1;
+            logBoot("diagnostic thread start failed\n", 0);
+        }
+    }
     return SCE_KERNEL_START_SUCCESS;
 }
 
 int module_stop(SceSize argc, const void *args) {
-
-    // Freeing hooks
-    while (current_hook-- > 0){
-        taiHookReleaseForKernel(hooks[current_hook], refs[current_hook]);
+    if (diagnosticThread >= 0) {
+        __atomic_store_n(&diagnosticsStop, 1, __ATOMIC_RELAXED);
+        SceUInt timeout = 1000000;
+        if (ksceKernelWaitThreadEnd(diagnosticThread, NULL, &timeout) < 0 ||
+            ksceKernelDeleteThread(diagnosticThread) < 0) return SCE_KERNEL_STOP_CANCEL;
+        diagnosticThread = -1;
     }
-
-    return SCE_KERNEL_STOP_SUCCESS;
-
+    return releaseHooks() ? SCE_KERNEL_STOP_SUCCESS : SCE_KERNEL_STOP_CANCEL;
 }
