@@ -35,32 +35,12 @@ static uint32_t centerSums[4];
 static uint8_t centers[4] = {127, 127, 127, 127};
 static uint8_t axisDeadZones[4];
 static uint32_t activeMapping[2];
-static unsigned calibrationRound;
+static uint8_t axisMinimum[4], axisMaximum[4];
 static uint8_t centerSamples = 0;
 static uint64_t nextCenterSample = 0;
 static volatile int centerSamplingLock = 0;
 static int guideChordHeld;
 static int guideCapturing;
-static SceUID diagnosticThread = -1;
-static unsigned diagnosticsActive;
-static unsigned diagnosticsStop;
-
-typedef struct {
-    uint64_t timestamp;
-    uint8_t axes[4];
-} CalibrationSample;
-
-typedef struct {
-    unsigned calls;
-    unsigned valid;
-    int port, result, count;
-    uint64_t timestamp;
-    uint8_t raw[4], output[4];
-} HookSnapshot;
-
-static CalibrationSample calibrationTrace[GUIDED_SAMPLES];
-static HookSnapshot hookTrace[2];
-static int hookTraceLock;
 
 static const char *const configPaths[] = {
     "ur0:tai/Happysticks/Happysticks.cfg",
@@ -336,7 +316,6 @@ void sampleCenter(const SceCtrlData *ctrl) {
             if (samples == requiredSamples) {
                 memset(centerSums, 0, sizeof(centerSums));
                 samples = 0;
-                calibrationRound++;
                 __atomic_store_n(&centerSamples, 0, __ATOMIC_RELAXED);
             }
             guideCapturing = 1;
@@ -349,9 +328,12 @@ void sampleCenter(const SceCtrlData *ctrl) {
     if (nextCenterSample == 0) nextCenterSample = ctrl->timeStamp + 50000;
     if (ctrl->timeStamp >= nextCenterSample) {
         const uint8_t *data = (const uint8_t *)ctrl;
-        for (int axis = 0; axis < 4; axis++) centerSums[axis] += data[12 + axis];
-        calibrationTrace[samples].timestamp = ctrl->timeStamp;
-        memcpy(calibrationTrace[samples].axes, data + 12, 4);
+        for (int axis = 0; axis < 4; axis++) {
+            uint8_t value = data[12 + axis];
+            centerSums[axis] += value;
+            if (samples == 0 || value < axisMinimum[axis]) axisMinimum[axis] = value;
+            if (samples == 0 || value > axisMaximum[axis]) axisMaximum[axis] = value;
+        }
         nextCenterSample = ctrl->timeStamp + 50000;
         samples++;
         if (guidedCalibration && samples % GUIDED_BATCH == 0) guideCapturing = 0;
@@ -359,14 +341,9 @@ void sampleCenter(const SceCtrlData *ctrl) {
             for (int axis = 0; axis < 4; axis++) {
                 unsigned rounding = adaptiveCalibration ? samples / 2 : 0;
                 centers[axis] = (centerSums[axis] + rounding) / samples;
-                if (!adaptiveCalibration) continue;
-                uint8_t minimum = centers[axis], maximum = centers[axis];
-                for (unsigned i = 0; i < samples; i++) {
-                    uint8_t value = calibrationTrace[i].axes[axis];
-                    if (value < minimum) minimum = value;
-                    if (value > maximum) maximum = value;
+                if (adaptiveCalibration) {
+                    axisDeadZones[axis] = adaptiveRadius(centers[axis], axisMinimum[axis], axisMaximum[axis]);
                 }
-                axisDeadZones[axis] = adaptiveRadius(centers[axis], minimum, maximum);
             }
             if (adaptiveCalibration) {
                 // Publish both axes of each stick together.
@@ -384,117 +361,10 @@ unlock:
     __sync_lock_release(&centerSamplingLock);
 }
 
-static void processController(int hook, int port, SceCtrlData *ctrl, int count, int ret) {
-    int valid = ctrl && ret > 0 && ret <= count;
-    int trace = __atomic_load_n(&diagnosticsActive, __ATOMIC_RELAXED);
-    uint8_t raw[4] = {0};
-    SceCtrlData *sample = valid ? &ctrl[ret - 1] : NULL;
-    if (sample) {
-        if (trace) memcpy(raw, (uint8_t *)sample + 12, sizeof(raw));
-        if (port == 0) sampleCenter(sample);
-        for (int i = 0; i < ret; i++) patchData((uint8_t *)&ctrl[i]);
-    }
-    if (trace && !__sync_lock_test_and_set(&hookTraceLock, 1)) {
-        HookSnapshot *entry = &hookTrace[hook];
-        entry->calls++;
-        entry->port = port;
-        entry->result = ret;
-        entry->count = count;
-        if (sample) {
-            entry->valid++;
-            entry->timestamp = sample->timeStamp;
-            memcpy(entry->raw, raw, sizeof(raw));
-            memcpy(entry->output, (uint8_t *)sample + 12, sizeof(entry->output));
-        }
-        __sync_lock_release(&hookTraceLock);
-    }
-}
-
-static void appendDiagnostic(char batch[4096], size_t *used, const char *line) {
-    size_t length = strlen(line);
-    if (*used + length >= 4096) {
-        logBoot(batch, 0);
-        *used = 0;
-    }
-    memcpy(batch + *used, line, length + 1);
-    *used += length;
-}
-
-static int writeDiagnostics(SceSize argc, void *args) {
-    unsigned logged = 0;
-    unsigned loggedRound = 0;
-    unsigned lastCalls[2] = {0, 0};
-    size_t used = 0;
-    char batch[4096];
-    char line[224];
-    logBoot("calibration diagnostics started\n", 0);
-    for (unsigned tick = 1; tick <= 1200; tick++) {
-        ksceKernelDelayThread(50000);
-        if (__atomic_load_n(&diagnosticsStop, __ATOMIC_RELAXED)) break;
-        unsigned samples = __atomic_load_n(&centerSamples, __ATOMIC_ACQUIRE);
-        CalibrationSample pending[GUIDED_SAMPLES];
-        uint8_t loggedCenters[4], loggedZones[4];
-        unsigned first = 0, count = 0;
-        int newRound = 0;
-        if (!__sync_lock_test_and_set(&centerSamplingLock, 1)) {
-            samples = __atomic_load_n(&centerSamples, __ATOMIC_RELAXED);
-            if (calibrationRound != loggedRound) {
-                loggedRound = calibrationRound;
-                logged = 0;
-                newRound = 1;
-            }
-            first = logged;
-            count = samples - logged;
-            memcpy(pending, calibrationTrace + logged, count * sizeof(*pending));
-            memcpy(loggedCenters, centers, sizeof(loggedCenters));
-            memcpy(loggedZones, axisDeadZones, sizeof(loggedZones));
-            logged = samples;
-            __sync_lock_release(&centerSamplingLock);
-        }
-        if (newRound) appendDiagnostic(batch, &used, "guided recalibration started\n");
-        for (unsigned i = 0; i < count; i++) {
-            const CalibrationSample *sample = &pending[i];
-            unsigned number = first + i + 1;
-            snprintf(line, sizeof(line), "sample %u stamp=%08x%08x raw=%u,%u,%u,%u\n",
-                number, (unsigned)(sample->timestamp >> 32), (unsigned)sample->timestamp,
-                (unsigned)sample->axes[0], (unsigned)sample->axes[1],
-                (unsigned)sample->axes[2], (unsigned)sample->axes[3]);
-            appendDiagnostic(batch, &used, line);
-            if (number == requiredSamples) {
-                snprintf(line, sizeof(line), "calibration complete, centres=%u,%u,%u,%u axis dead zones=%u,%u,%u,%u\n",
-                    (unsigned)loggedCenters[0], (unsigned)loggedCenters[1],
-                    (unsigned)loggedCenters[2], (unsigned)loggedCenters[3],
-                    (unsigned)loggedZones[0], (unsigned)loggedZones[1],
-                    (unsigned)loggedZones[2], (unsigned)loggedZones[3]);
-                appendDiagnostic(batch, &used, line);
-            }
-        }
-        HookSnapshot snapshots[2];
-        if (!__sync_lock_test_and_set(&hookTraceLock, 1)) {
-            memcpy(snapshots, hookTrace, sizeof(snapshots));
-            __sync_lock_release(&hookTraceLock);
-            for (unsigned i = 0; i < 2; i++) {
-                const HookSnapshot *entry = &snapshots[i];
-                if (entry->calls == lastCalls[i] && tick % 40 != 0) continue;
-                lastCalls[i] = entry->calls;
-                snprintf(line, sizeof(line),
-                    "%ums %s samples=%u calls=%u valid=%u last port=%d ret=%d count=%d last valid stamp=%08x%08x raw=%u,%u,%u,%u out=%u,%u,%u,%u\n",
-                    tick * 50, i == 0 ? "peek" : "read", samples, entry->calls, entry->valid,
-                    entry->port, entry->result, entry->count,
-                    (unsigned)(entry->timestamp >> 32), (unsigned)entry->timestamp,
-                    (unsigned)entry->raw[0], (unsigned)entry->raw[1], (unsigned)entry->raw[2], (unsigned)entry->raw[3],
-                    (unsigned)entry->output[0], (unsigned)entry->output[1], (unsigned)entry->output[2], (unsigned)entry->output[3]);
-                appendDiagnostic(batch, &used, line);
-            }
-        }
-        if (used && tick % 20 == 0) {
-            logBoot(batch, 0);
-            used = 0;
-        }
-    }
-    __atomic_store_n(&diagnosticsActive, 0, __ATOMIC_RELAXED);
-    if (used) logBoot(batch, 0);
-    return 0;
+static void processController(int port, SceCtrlData *ctrl, int count, int ret) {
+    if (!ctrl || ret <= 0 || ret > count) return;
+    if (port == 0) sampleCenter(&ctrl[ret - 1]);
+    for (int i = 0; i < ret; i++) patchData((uint8_t *)&ctrl[i]);
 }
 
 static int parseConfig(const char *buffer, Config *result) {
@@ -584,13 +454,13 @@ int ksceCtrlSetSamplingMode_patched(SceCtrlPadInputMode mode) {
 
 int ksceCtrlPeekBufferPositive_patched(int port, SceCtrlData *ctrl, int count) {
     int ret = TAI_CONTINUE(int, refs[0], port, ctrl, count);
-    processController(0, port, ctrl, count, ret);
+    processController(port, ctrl, count, ret);
     return ret;
 }
 
 int ksceCtrlReadBufferPositive_patched(int port, SceCtrlData *ctrl, int count) {
     int ret = TAI_CONTINUE(int, refs[1], port, ctrl, count);
-    processController(1, port, ctrl, count, ret);
+    processController(port, ctrl, count, ret);
     return ret;
 }
 
@@ -617,29 +487,9 @@ int module_start(SceSize argc, const void *args) {
         return SCE_KERNEL_START_SUCCESS;
     }
     logBoot("startup complete\n", 0);
-    diagnosticThread = ksceKernelCreateThread("HappysticksLog", writeDiagnostics,
-        0x10000100, 0x4000, 0, 0, NULL);
-    if (diagnosticThread < 0) {
-        logBoot("diagnostic thread creation failed\n", 0);
-    } else {
-        __atomic_store_n(&diagnosticsActive, 1, __ATOMIC_RELAXED);
-        if (ksceKernelStartThread(diagnosticThread, 0, NULL) < 0) {
-            __atomic_store_n(&diagnosticsActive, 0, __ATOMIC_RELAXED);
-            ksceKernelDeleteThread(diagnosticThread);
-            diagnosticThread = -1;
-            logBoot("diagnostic thread start failed\n", 0);
-        }
-    }
     return SCE_KERNEL_START_SUCCESS;
 }
 
 int module_stop(SceSize argc, const void *args) {
-    if (diagnosticThread >= 0) {
-        __atomic_store_n(&diagnosticsStop, 1, __ATOMIC_RELAXED);
-        SceUInt timeout = 1000000;
-        if (ksceKernelWaitThreadEnd(diagnosticThread, NULL, &timeout) < 0 ||
-            ksceKernelDeleteThread(diagnosticThread) < 0) return SCE_KERNEL_STOP_CANCEL;
-        diagnosticThread = -1;
-    }
     return releaseHooks() ? SCE_KERNEL_STOP_SUCCESS : SCE_KERNEL_STOP_CANCEL;
 }

@@ -85,7 +85,7 @@ Guided mode uses the same adaptive mapping, based on all four captures. To try a
 
 Happysticks records the settings path and the result of each hook installation in `boot.log`. It writes to `ur0:tai/Happysticks/boot.log` if an SKPRX exists at the internal install path. Otherwise it writes to `ux0:Happysticks/boot.log`. An absent log can mean taiHEN never reached the module entry point or the volume was unavailable or unwritable. If boot hangs, hold L while powering on to skip taiHEN plugins, then remove the Happysticks entry.
 
-For about the first minute after the plugin loads, the log records calibration samples, calculated centres and dead zones, and up to 20 snapshots per second from active controller hooks. Raw and processed axes appear in left X, left Y, right X, right Y order. Open the tester promptly after boot if you want to capture a guided session in the log. Guided captures still work after logging ends.
+The log is written during startup. Controller polling and calibration do not write to disk.
 
 ### 1) Introduction
 
