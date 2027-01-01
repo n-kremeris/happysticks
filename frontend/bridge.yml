@@ -1,0 +1,4 @@
+HappysticksBridge:
+  attributes: 0
+  main:
+    start: module_start

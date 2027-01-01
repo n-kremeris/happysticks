@@ -1,0 +1,14 @@
+Happysticks:
+  attributes: 0
+  version:
+    major: 1
+    minor: 3
+  main:
+    start: module_start
+    stop: module_stop
+  libraries:
+    Happysticks:
+      syscall: true
+      functions:
+        - happysticksGetSnapshot: 0x4CA9620E
+        - happysticksSaveMapping: 0x1979CF14

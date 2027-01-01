@@ -1,45 +1,18 @@
-cmake_minimum_required(VERSION 2.8)
+cmake_minimum_required(VERSION 3.10)
 
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-  if(DEFINED ENV{VITASDK})
-    set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
-  else()
-    message(FATAL_ERROR "Please define VITASDK to point to your SDK path!")
+  if(NOT DEFINED ENV{VITASDK})
+    message(FATAL_ERROR "Set VITASDK to your VitaSDK path")
   endif()
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE FILEPATH "Vita toolchain")
 endif()
 
-project(Happysticks)
+project(Happysticks C)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O3 -std=gnu99")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11 -fno-rtti -fno-exceptions")
+set(CMAKE_C_STANDARD 99)
+add_compile_options(-Wall -Wextra -O2)
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q")
 
-include_directories(
-)
-
-link_directories(
-  ${CMAKE_CURRENT_BINARY_DIR}
-)
-
-add_definitions(-DRELEASE)
-
-add_executable(Happysticks
-  main.c
-  math.c
-)
-
-target_link_libraries(Happysticks
-  taihenForKernel_stub
-  SceLibKernel_stub
-  SceIofilemgrForDriver_stub
-  k
-  gcc
-)
-
-set_target_properties(Happysticks
-  PROPERTIES LINK_FLAGS "-nostdlib"
-)
-
-vita_create_self(Happysticks.skprx Happysticks
-  CONFIG ${CMAKE_SOURCE_DIR}/Happysticks.yml
-)
+add_subdirectory(kernel)
+add_subdirectory(frontend)

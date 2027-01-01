@@ -1,7 +1,53 @@
 #include <assert.h>
+#include <stddef.h>
 #include "calibration.h"
 
+static void testGuidedCapture(void) {
+    CalibrationCapture captures = {0};
+    Calibration mapping;
+    uint8_t axes[4] = {114, 140, 0, 255};
+    uint8_t adjusted[4];
+    uint64_t timestamp = 1000000;
+
+    assert(!finishCapture(&captures, &mapping));
+    startCapture(&captures, 0);
+    assert(!captures.recording);
+    for (unsigned batch = 0; batch < CAPTURE_COUNT; batch++) {
+        startCapture(&captures, timestamp);
+        assert(captures.recording);
+        for (int i = 0; i < SAMPLES_PER_CAPTURE; i++) {
+            captureSample(&captures, timestamp + CAPTURE_INTERVAL_US - 1, axes);
+            assert(captures.count == batch * SAMPLES_PER_CAPTURE + i);
+            timestamp += CAPTURE_INTERVAL_US;
+            axes[0] = 112 + batch * 2;
+            captureSample(&captures, timestamp, axes);
+            captureSample(&captures, timestamp, axes);
+        }
+        assert(!captures.recording);
+        assert(captures.count == (batch + 1) * SAMPLES_PER_CAPTURE);
+        assert(finishCapture(&captures, &mapping) == (batch + 1 == CAPTURE_COUNT));
+    }
+    startCapture(&captures, timestamp);
+    assert(!captures.recording);
+    assert(validCalibration(&mapping));
+    assert(mapping.centers[0] == 115 && mapping.radii[0] == 5);
+    assert(mapping.centers[1] == 140 && mapping.radii[1] == 2);
+
+    applyCalibration(adjusted, axes, NULL);
+    assert(adjusted[0] == 118 && adjusted[1] == 140);
+    applyCalibration(adjusted, axes, &mapping);
+    assert(adjusted[0] == 127 && adjusted[1] == 127);
+    assert(adjusted[2] == 0 && adjusted[3] == 255);
+    applyCalibration(axes, axes, &mapping);
+    assert(axes[0] == adjusted[0] && axes[1] == adjusted[1]);
+    mapping.radii[0] = 0;
+    assert(!validCalibration(&mapping));
+    mapping.radii[0] = 17;
+    assert(!validCalibration(&mapping));
+}
+
 int main(void) {
+    testGuidedCapture();
     assert(adaptiveRadius(114, 112, 115) == 4);
     assert(adaptiveRadius(114, 112, 125) == 13);
     assert(adaptiveRadius(114, 0, 255) == 16);
@@ -9,22 +55,9 @@ int main(void) {
     assert(recenterWithDeadZone(127, 114, 13) == 127);
     assert(recenterWithDeadZone(100, 114, 13) < 127);
     assert(recenterWithDeadZone(129, 114, 13) > 127);
-    assert(recenterAxis(0, 100) == 0);
-    assert(recenterAxis(100, 100) == 127);
-    assert(recenterAxis(255, 100) == 255);
-    assert(recenterAxis(130, 130) == 127);
-    assert(recenterAxis(0, 130) == 0);
-    assert(recenterAxis(255, 130) == 255);
-    assert(recenterAxis(64, 100) < 127);
-    assert(recenterAxis(180, 100) > 127);
-    assert(recenterAxis(0, 0) == 0);
-    assert(recenterAxis(255, 255) == 255);
+    assert(recenterWithDeadZone(42, 0, 2) == 42);
+    assert(recenterWithDeadZone(42, 255, 2) == 42);
     for (int center = 1; center < 255; center++) {
-        assert(recenterAxis(0, center) == 0);
-        assert(recenterAxis(center, center) == 127);
-        assert(recenterAxis(255, center) == 255);
-        for (int value = 1; value < 256; value++)
-            assert(recenterAxis(value, center) >= recenterAxis(value - 1, center));
         for (int radius = 2; radius <= 16; radius++) {
             assert(recenterWithDeadZone(0, center, radius) == 0);
             assert(recenterWithDeadZone(center, center, radius) == 127);
